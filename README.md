@@ -5,6 +5,8 @@
 
 [![PayPalで開発を支援する](https://www.paypalobjects.com/en_US/i/btn/btn_donateCC_LG.gif)](https://paypal.me/okako1124)
 
+**Qiita解説記事**　[機器が止まった？ 画面の更新が止まった？ GoとReactでIoT監視の通信断を切り分ける](https://qiita.com/okakousuke1124/items/08d1f83a2c3c44c9c3e2)
+
 ![監視画面。6台の機器の状態と温度グラフ、障害・復旧の履歴を表示している](docs/screenshot.png)
 
 - 機器の名前・場所・測定値はすべて架空です。実在の設備や業務のデータは含みません。
