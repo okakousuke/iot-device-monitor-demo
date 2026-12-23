@@ -1,0 +1,18 @@
+node_modules/
+/public/app.js*
+/data/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+/.tools/
+*.exe
+/iot-monitor
+*.png
+!/docs/*.png
+# -data で別のフォルダを指定した場合の保存データ
+state.json*
+journal.jsonl*
+auth.json*
+lock

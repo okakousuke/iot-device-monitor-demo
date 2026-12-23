@@ -1,0 +1,26 @@
+{
+  "name": "iot-device-monitor-demo",
+  "version": "0.1.0",
+  "description": "架空のIoT機器を監視するローカル専用のデモ（Go + React + TypeScript）",
+  "scripts": {
+    "typecheck": "tsc",
+    "build": "tsc && esbuild src/main.tsx --bundle --minify --target=es2022 --outfile=public/app.js",
+    "start": "go run .",
+    "test": "go test ./...",
+    "test:e2e": "node e2e/browser.mjs"
+  },
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "dependencies": {
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "esbuild": "^0.28.2",
+    "playwright-core": "^1.66.1",
+    "typescript": "^5.9.3"
+  }
+}
