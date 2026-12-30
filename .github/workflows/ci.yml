@@ -4,8 +4,7 @@ on:
   push:
     branches:
       - main
-      - ci/v0.3.0-phase1-3
-      - ci/v0.3.0-phase4
+      - ci/v0.3.0-final
   pull_request:
     branches:
       - main
@@ -87,8 +86,8 @@ jobs:
 
   browser:
     name: Browser (Ubuntu)
-    # 現段階の自動実行は専用ブランチへのpushだけ。ほかは手動で実行する。
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/ci/v0.3.0-phase4')
+    # 対象ブランチへのpushと手動実行で動かす。プルリクエストでは実行しない。
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

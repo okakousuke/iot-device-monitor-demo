@@ -1,6 +1,6 @@
 {
   "name": "iot-device-monitor-demo",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "架空のIoT機器を監視するローカル専用のデモ（Go + React + TypeScript）",
   "scripts": {
     "typecheck": "tsc",

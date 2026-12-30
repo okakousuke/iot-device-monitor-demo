@@ -76,7 +76,7 @@ Windowsでは、製品を `CTRL_BREAK_EVENT` で通常終了させます。こ�
 
 `.github/workflows/ci.yml` の `browser` ジョブが、`ubuntu-24.04` に用意されているChromeとPython 3で同じ検査を行います。
 
-ブラウザー試験は `ci/v0.3.0-phase4` へのpushで自動実行します。プルリクエストでは実行しません。`workflow_dispatch` による手動実行は、このワークフローが既定ブランチに入ってから利用できます。成果物はアップロードしません。
+ブラウザー試験は `main` と `ci/v0.3.0-final` へのpushで自動実行します。プルリクエストでは実行しません。`workflow_dispatch` による手動実行は、このワークフローが既定ブランチに入ってから利用できます。成果物はアップロードしません。
 
 ## ファイル
 
