@@ -21,19 +21,26 @@ import (
 )
 
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if len(os.Args) > 1 && os.Args[1] == "client" {
+		if err := clientMain(ctx, os.Args[2:], os.Getenv(keyVariable)); err != nil && !errors.Is(err, flag.ErrHelp) {
+			log.Fatal(err)
+		}
+		return
+	}
 	port := flag.Int("port", 8787, "待ち受けポート（127.0.0.1 のみ）")
 	dataDir := flag.String("data", "data", "データの保存先フォルダ（変更する場合はGitリポジトリの外を推奨）")
 	publicDir := flag.String("public", "public", "画面ファイルのフォルダ")
 	sim := flag.Bool("simulate", true, "架空機器のシミュレーターを動かす")
+	end := flag.Bool("end-sessions", false, "全利用者のログインを終えてから始める（控えから戻したとき用）")
 	flag.Parse()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := run(ctx, *port, *dataDir, *publicDir, *sim); err != nil {
+	if err := run(ctx, *port, *dataDir, *publicDir, *sim, *end); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context, port int, dataDir, publicDir string, sim bool) error {
+func run(ctx context.Context, port int, dataDir, publicDir string, sim, endSessions bool) error {
 	if _, err := os.Stat(filepath.Join(publicDir, "app.js")); err != nil {
 		log.Print("画面が未ビルドです。先に npm run build を実行してください")
 	}
@@ -52,6 +59,12 @@ func run(ctx context.Context, port int, dataDir, publicDir string, sim bool) err
 	}
 	for _, name := range slices.Sorted(maps.Keys(issued)) {
 		fmt.Fprintf(os.Stderr, "初期パスワード（この1回だけ表示します） %s: %s\n", name, issued[name])
+	}
+	if endSessions {
+		if err := auth.EndSessions(); err != nil {
+			return errors.Join(err, store.Close())
+		}
+		log.Print("全利用者のログインを終えました")
 	}
 	m := newMonitor(state, store, wallClock)
 
@@ -74,7 +87,7 @@ func run(ctx context.Context, port int, dataDir, publicDir string, sim bool) err
 	log.Printf("起動しました: %s", url)
 	var background sync.WaitGroup // 保存先を閉じる前に、すべての終了を待つ
 	if sim {
-		background.Go(func() { simulate(ctx, m, url, auth.deviceToken) })
+		background.Go(func() { simulate(ctx, m, auth, url) })
 	}
 	background.Go(func() {
 		t := time.NewTicker(500 * time.Millisecond)
@@ -85,6 +98,7 @@ func run(ctx context.Context, port int, dataDir, publicDir string, sim bool) err
 				return
 			case <-t.C:
 				m.Tick()
+				auth.Flush()
 			}
 		}
 	})

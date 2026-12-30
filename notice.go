@@ -5,6 +5,8 @@ import (
 	"fmt"
 )
 
+var errBadNotice = errors.New("through には、届いている通知のIDを指定してください")
+
 // NoticeKind は通知の種類。
 type NoticeKind string
 
@@ -29,6 +31,26 @@ type Notice struct {
 	Kind        NoticeKind `json:"kind"`
 	At          int64      `json:"at"`
 	Temperature *float64   `json:"temperature,omitempty"`
+	WarningTemp float64    `json:"warningTemp,omitempty"` // 判定に使った警告のしきい値。0 は既定値
+}
+
+// Read は通知の既読。Through 以前の通知をすべて既読とする。
+type Read struct {
+	User    string `json:"user"`
+	Through int64  `json:"through"`
+}
+
+// MarkRead は、利用者が through までの通知を読んだことを記録する。既読を未読に戻すことはない。
+func (m *Monitor) MarkRead(user string, through int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if through <= 0 || through > m.p.NoticeID {
+		return errBadNotice
+	}
+	if through <= m.p.Reads[user] {
+		return nil
+	}
+	return m.commit(Entry{Read: &Read{user, through}})
 }
 
 func (k NoticeKind) valid() bool {
@@ -60,7 +82,7 @@ func (p *persisted) buildNotice(d *Device, state State, temp *float64, now int64
 			return nil
 		}
 	}
-	return &Notice{ID: p.NoticeID + 1, DeviceID: d.ID, Kind: kind, At: now, Temperature: temp}
+	return &Notice{ID: p.NoticeID + 1, DeviceID: d.ID, Kind: kind, At: now, Temperature: temp, WarningTemp: d.WarningTemp}
 }
 
 func (n Notice) validate() error {
@@ -73,9 +95,18 @@ func (n Notice) validate() error {
 		return errors.New("通知の日時が不正です")
 	case n.Temperature != nil && !validTemp(*n.Temperature):
 		return errors.New("通知の温度が不正です")
+	case n.WarningTemp != 0 && !validLimit(n.WarningTemp):
+		return errors.New("通知のしきい値が不正です")
 	}
-	if err := State(n.Kind).checkMeasured(n.Temperature); err != nil {
+	if err := State(n.Kind).checkMeasured(n.Temperature, n.WarningTemp); err != nil {
 		return fmt.Errorf("通知の%w", err)
+	}
+	return nil
+}
+
+func (r Read) validate() error {
+	if r.User == "" || r.Through <= 0 {
+		return errors.New("通知の既読の情報が不正です")
 	}
 	return nil
 }
@@ -103,6 +134,14 @@ func (p *persisted) validateNotices() error {
 	}
 	if newest != p.NoticeID {
 		return fmt.Errorf("noticeId（%d）が最新の通知ID（%d）と一致しません", p.NoticeID, newest)
+	}
+	for user, through := range p.Reads {
+		if err := (Read{user, through}).validate(); err != nil {
+			return err
+		}
+		if through > p.NoticeID {
+			return fmt.Errorf("既読の通知ID（%d）が最新の通知ID（%d）を超えています", through, p.NoticeID)
+		}
 	}
 	return nil
 }

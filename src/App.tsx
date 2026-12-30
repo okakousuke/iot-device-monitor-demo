@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { fetchUser, post } from './api';
+import { AdminPanel } from './AdminPanel';
 import { DeviceCard } from './DeviceCard';
 import { EventHistory } from './EventHistory';
-import { describeNotice, noticeState, timeOf } from './format';
+import { describeNotice, noticeState, roleLabel, timeOf } from './format';
 import { Login } from './Login';
 import { NoticeList } from './NoticeList';
+import { PasswordForm } from './PasswordForm';
 import { StatusIcon } from './StatusBadge';
 import type { Notice, Snapshot, State, User } from './types';
 import { useMonitorStream, type Connection } from './useMonitorStream';
@@ -63,8 +65,8 @@ export function App() {
     return () => { active = false; window.clearTimeout(timer); };
   }, [user]);
 
-  const signedOut = useCallback(() => {
-    setNotice('ログアウトしたか、ログインの有効期限が切れました。もう一度ログインしてください。');
+  const signedOut = useCallback((message = 'ログアウトしたか、ログインが無効になりました。もう一度ログインしてください。') => {
+    setNotice(message);
     setUser(null);
   }, []);
   const login = (u: User) => { setNotice(null); setUser(u); };
@@ -75,8 +77,10 @@ export function App() {
   return user ? <Dashboard user={user} onSignedOut={signedOut} /> : <Login notice={notice} onLogin={login} />;
 }
 
-function Dashboard({ user, onSignedOut }: { user: User; onSignedOut: () => void }) {
+function Dashboard({ user: loggedIn, onSignedOut }: { user: User; onSignedOut: (message?: string) => void }) {
   const { snapshot, connection } = useMonitorStream(onSignedOut);
+  const user = snapshot?.user ?? loggedIn; // 権限はログイン中にも変わる
+  const [changing, setChanging] = useState(false);
   const [logoutError, setLogoutError] = useState<string | null>(null);
   const logout = async () => {
     const error = await post('/api/logout');
@@ -98,12 +102,14 @@ function Dashboard({ user, onSignedOut }: { user: User; onSignedOut: () => void 
           <p className={`connection ${connection}`} role="status">
             <span aria-hidden="true" />{connectionLabel[connection]}
           </p>
-          <p className="user">{user.name}（{user.role === 'admin' ? '管理者' : '閲覧者'}）</p>
+          <p className="user">{user.name}（{roleLabel[user.role]}）</p>
+          <button type="button" aria-expanded={changing} onClick={() => setChanging(!changing)}>パスワードの変更</button>
           <button type="button" onClick={() => void logout()}>ログアウト</button>
         </div>
       </header>
 
       <main>
+        {changing && <PasswordForm onClose={() => setChanging(false)} onChanged={onSignedOut} />}
         {logoutError && <p className="banner" role="alert">{logoutError}</p>}
         {connection === 'lost' && (
           <p className="banner" role="alert">
@@ -133,7 +139,7 @@ function Dashboard({ user, onSignedOut }: { user: User; onSignedOut: () => void 
               <div className="section-head">
                 <h2 id="devices-title">機器の状態</h2>
                 <p className="muted">
-                  {snapshot.limits.warningTemp}℃以上で警告、受信が{snapshot.limits.missingAfterMs / 1000}秒途絶えると未受信、
+                  既定では{snapshot.limits.warningTemp}℃以上で警告、受信が{snapshot.limits.missingAfterMs / 1000}秒途絶えると未受信、
                   {snapshot.limits.offlineAfterMs / 1000}秒でオフライン
                 </p>
               </div>
@@ -149,14 +155,16 @@ function Dashboard({ user, onSignedOut }: { user: User; onSignedOut: () => void 
                       recovered={recent?.kind === 'recovered' && snapshot.now - recent.at < RECOVERED_MS}
                       live={live}
                       canOperate={user.role === 'admin'}
+                      external={snapshot.clients.includes(d.id)}
                     />
                   );
                 })}
               </div>
             </section>
 
-            <NoticeList notices={snapshot.notices} devices={snapshot.devices} cooldownMs={snapshot.limits.noticeCooldownMs} />
+            <NoticeList notices={snapshot.notices} devices={snapshot.devices} cooldownMs={snapshot.limits.noticeCooldownMs} readThrough={snapshot.readThrough} live={live} />
             <EventHistory events={snapshot.events} devices={snapshot.devices} />
+            {user.role === 'admin' && <AdminPanel me={user.name} auditId={snapshot.auditId ?? 0} live={live} />}
           </div>
         )}
       </main>

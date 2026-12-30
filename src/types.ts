@@ -16,6 +16,7 @@ export interface Device {
   faultSince: number;
   lastSeen: number;
   history: Reading[];
+  warningTemp?: number; // 省略時は limits.warningTemp
 }
 
 export interface MonitorEvent {
@@ -51,4 +52,23 @@ export interface Snapshot {
   devices: Device[];
   events: MonitorEvent[];
   notices: Notice[];
+  user: User;
+  readThrough: number;
+  auditId?: number;
+  clients: string[]; // 架空クライアントが送信する機器
+}
+
+export interface UserInfo extends User {
+  disabled: boolean;
+  sessions: number;
+}
+
+export interface Audit {
+  id: number;
+  at: number;
+  actor?: string;
+  action: string;
+  target?: string;
+  from?: string;
+  to?: string;
 }

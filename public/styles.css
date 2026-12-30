@@ -123,6 +123,21 @@ fieldset:disabled label { cursor: default; }
 .notices li p { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .notices li .status-icon { margin-top: 3px; }
 
+.unread-count, .unread { margin-left: 8px; padding: 1px 8px; border-radius: 99px; background: var(--accent); color: var(--accent-ink); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.mark-read { margin: 0 0 12px; }
+
+.password-form { max-width: 480px; margin-bottom: 20px; }
+.panel { display: grid; gap: 14px; padding: 20px; border-radius: 14px; background: var(--surface); }
+.panel label { display: grid; gap: 4px; font-size: 14px; }
+.row { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; }
+.row button { margin: 0; }
+.add-user { margin-top: 12px; }
+.issued { margin-bottom: 12px; padding: 14px 16px; border: 1px solid var(--accent); border-radius: 10px; background: var(--surface); }
+.issued code { font-size: 17px; user-select: all; }
+td .row { gap: 8px; }
+td button, td select { padding: 4px 10px; font-size: 13px; }
+button:disabled, select:disabled { opacity: .55; cursor: default; }
+
 .filter { display: flex; align-items: center; gap: 8px; font-size: 14px; }
 select, button, input:not([type="radio"]) { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--control); border-radius: 8px; padding: 6px 12px; }
 button { cursor: pointer; margin-top: 12px; }
@@ -130,6 +145,8 @@ button:hover { background: var(--hairline); }
 .table-wrap { padding: 6px 12px; border-radius: 14px; background: var(--surface); overflow-x: auto; }
 .table-wrap th, .table-wrap td { padding: 10px 8px; }
 .table-wrap tr:last-child td { border-bottom: 0; }
+
+.history > .error { margin-bottom: 12px; }
 
 .toasts { position: fixed; right: 20px; bottom: 20px; display: grid; gap: 8px; width: min(360px, calc(100vw - 40px)); pointer-events: none; }
 .toast { border: 1px solid var(--hairline); display: flex; gap: 10px; padding: 12px 14px; border-radius: 10px; background: var(--surface); box-shadow: 0 6px 24px rgb(0 0 0 / .22); font-size: 14px; }

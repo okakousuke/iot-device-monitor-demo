@@ -18,9 +18,10 @@ interface Props {
   recovered: boolean;
   live: boolean;
   canOperate: boolean;
+  external: boolean; // 架空クライアントが送信している
 }
 
-export function DeviceCard({ device: d, now, limits, recovered, live, canOperate }: Props) {
+export function DeviceCard({ device: d, now, limits, recovered, live, canOperate, external }: Props) {
   const [pending, setPending] = useState<Mode | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
@@ -65,14 +66,14 @@ export function DeviceCard({ device: d, now, limits, recovered, live, canOperate
         </dl>
       </div>
       <p className="note">
-        {latest ? `温度は ${timeOf(latest.at)} に受信した値です` : '温度をまだ受信していません'}
+        {latest ? `温度は ${timeOf(latest.at)} の値です` : '温度をまだ受信していません'}
       </p>
 
       <TemperatureChart
         name={d.name}
         history={d.history}
         now={now}
-        warningTemp={limits.warningTemp}
+        warningTemp={d.warningTemp ?? limits.warningTemp}
         gapMs={limits.missingAfterMs}
       />
 
@@ -81,7 +82,7 @@ export function DeviceCard({ device: d, now, limits, recovered, live, canOperate
         {open && (
           <div className="values" tabIndex={0} role="region" aria-label={`${d.name}の測定値`}>
             <table>
-              <thead><tr><th scope="col">受信時刻</th><th scope="col">温度</th></tr></thead>
+              <thead><tr><th scope="col">測定時刻</th><th scope="col">温度</th></tr></thead>
               <tbody>
                 {[...d.history].reverse().map((r, i) => (
                   <tr key={`${r.at}-${d.history.length - i}`}><td>{timeOf(r.at)}</td><td>{r.temperature.toFixed(1)}℃</td></tr>
@@ -92,7 +93,7 @@ export function DeviceCard({ device: d, now, limits, recovered, live, canOperate
         )}
       </details>
 
-      <fieldset disabled={!live || !canOperate} aria-busy={pending !== null}>
+      {external ? <p className="note">送信元：架空クライアント（シミュレーターは停止中）</p> : <fieldset disabled={!live || !canOperate} aria-busy={pending !== null}>
         <legend>シミュレーターの動作{!canOperate && '（変更は管理者のみ）'}</legend>
         <div className="segmented">
           {modes.map((m) => (
@@ -108,7 +109,7 @@ export function DeviceCard({ device: d, now, limits, recovered, live, canOperate
             </label>
           ))}
         </div>
-      </fieldset>
+      </fieldset>}
       {error && <p className="error" role="alert">{error}</p>}
     </article>
   );

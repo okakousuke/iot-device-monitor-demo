@@ -1,21 +1,26 @@
 import type { User } from './types';
 
-/** 成功すれば null、失敗すれば利用者に見せる説明を返す。 */
-export async function post(path: string, body?: unknown): Promise<string | null> {
+type Result<T> = { value: T; error: null } | { value: null; error: string };
+
+/** body を指定すると POST、省略すると GET で要求する。失敗すれば、利用者に見せる説明を error に入れる。 */
+export async function request<T>(path: string, body?: unknown): Promise<Result<T>> {
   try {
     const res = await fetch(path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      method: body === undefined ? 'GET' : 'POST',
+      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(10_000),
     });
-    if (res.ok) return null;
-    const v = (await res.json().catch(() => null)) as { error?: string } | null;
-    return v?.error ?? '処理できませんでした';
+    const v = (await res.json().catch(() => null)) as (T & { error?: string }) | null;
+    if (res.ok) return { value: v as T, error: null };
+    return { value: null, error: v?.error ?? '処理できませんでした' };
   } catch {
-    return 'サーバーに接続できないため、処理できませんでした';
+    return { value: null, error: 'サーバーに接続できないため、処理できませんでした' };
   }
 }
+
+/** 値を返さない操作を行う。成功すれば null、失敗すれば説明を返す。 */
+export const post = async (path: string, body: unknown = {}) => (await request(path, body)).error;
 
 /** ログイン中の利用者を返す。ログインしていなければ null。接続できなければ例外になる。 */
 export async function fetchUser(): Promise<User | null> {

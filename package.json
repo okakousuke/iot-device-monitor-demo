@@ -5,9 +5,7 @@
   "scripts": {
     "typecheck": "tsc",
     "build": "tsc && esbuild src/main.tsx --bundle --minify --target=es2022 --outfile=public/app.js",
-    "start": "go run .",
-    "test": "go test ./...",
-    "test:e2e": "node e2e/browser.mjs"
+    "start": "go run ."
   },
   "license": "MIT",
   "type": "module",

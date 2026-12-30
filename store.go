@@ -17,6 +17,7 @@ import (
 const compactEvery = 5_000 // ジャーナルがこの件数に達したらスナップショットにまとめる
 
 // Store は「スナップショット＋追記ジャーナル」で状態をローカルに保存する。
+// 次のファイルを、保存先の v2 フォルダに置く。形式と以前の版からの移行は version.go にある。
 //
 //   - state.json    ある時点の全状態。一時ファイルに書いてから置き換える
 //   - journal.jsonl それ以降の変更。1行が1操作
@@ -26,6 +27,7 @@ const compactEvery = 5_000 // ジャーナルがこの件数に達したらス�
 type Store struct {
 	dir     string
 	lock    *os.File
+	root    *os.File // 保存先の直下にある、以前の版の lock（Windows 以外で、フォルダに変えた起動の間だけ）
 	f       *os.File // journal.jsonl。Prepare までは開かない（nil）
 	size    int64    // 正常に書き込めた末尾の位置
 	torn    int      // 末尾にある書きかけの行のバイト数。Prepare で取り除く
@@ -109,68 +111,93 @@ func excludesData(text string) bool {
 	return true
 }
 
-// openData は保存先をロックし、監視データと利用者を読み込んで、書き込める状態にする。
-// 一方の復旧や作成が、もう一方の破損による拒否より先に行われないよう、すべての検証に成功するまで何も変更しない。
+// openData は保存先 root をロックし、監視データと利用者を読み込んで、書き込める状態にする。
+// 一方の復旧や作成が、もう一方の破損による拒否より先に行われないよう、すべての検証に成功するまで、既存のファイルを変更しない。
 // issued は、初回だけ発行するパスワード。
-func openData(dir string, clock func() time.Time) (s *Store, p *persisted, a *Auth, issued map[string]string, err error) {
-	if s, p, err = openStore(dir); err != nil {
+func openData(root string, clock func() time.Time) (s *Store, p *persisted, a *Auth, issued map[string]string, err error) {
+	l, err := locate(root)
+	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	if a, issued, err = openAuth(dir, clock); err == nil {
+	if s, p, err = openStore(l.dir); err != nil {
+		return nil, nil, nil, nil, errors.Join(err, l.close())
+	}
+	if a, issued, err = openAuth(l.dir, clock); err == nil && issued == nil {
+		err = checkAuthSeq(l.dir, p, &a.data)
+	}
+	if err == nil {
+		err = l.block()
+	}
+	if err == nil {
+		excludeFromGit(root)
 		err = s.Prepare()
 	}
 	if err == nil && issued != nil {
+		// 前の auth.json で使った番号と重ならないようにする
+		a.data.Seq = p.AuthSeq
+		a.enqueue(Audit{Action: ActAuthInit})
 		// 最後に保存する。後の処理が失敗すると、パスワードを表示できないまま auth.json だけが残ってしまう。
 		err = a.save()
 	}
 	if err != nil {
-		return nil, nil, nil, nil, errors.Join(err, s.Close())
+		return nil, nil, nil, nil, errors.Join(err, s.Close(), l.close())
 	}
+	l.warnLegacyWrites()
+	warnLeftovers(l.dir, "保存", "state.json"+tempSuffix, "auth.json"+tempSuffix)
+	s.root = l.lock
 	return s, p, a, issued, nil
 }
 
-// openStore は保存先をロックして状態を復元する。保存データは読み取るだけで、変更しない。
+// openStore は、この版のデータがあるフォルダをロックして状態を復元する。保存データは読み取るだけで、変更しない。
 // 書き込みを始める前に、ほかの保存データも検証してから Prepare を呼ぶ。
 func openStore(dir string) (_ *Store, _ *persisted, err error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, nil, err
-	}
 	s := &Store{dir: dir, limit: compactEvery}
-	defer func() {
-		if err != nil {
-			s.lock.Close() // 未取得（nil）でも安全
-		}
-	}()
 	if s.lock, err = lockDir(dir); err != nil {
 		return nil, nil, err
 	}
-	p, err := loadSnapshot(filepath.Join(dir, "state.json"))
+	p, err := s.load(false)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, errors.Join(err, s.lock.Close())
+	}
+	return s, p, nil
+}
+
+// load は state.json と journal.jsonl を検証し、状態を復元する。ファイルは変更しない。
+// legacy なら以前の版の形式として読む。以前の版では、初回の起動時や集約の前には、ファイルがないことがある。
+func (s *Store) load(legacy bool) (*persisted, error) {
+	path := filepath.Join(s.dir, "state.json")
+	p, err := loadSnapshot(path, legacy)
+	if err != nil {
+		return nil, err
 	}
 	b, err := os.ReadFile(s.journal())
 	if errors.Is(err, fs.ErrNotExist) {
-		if _, err = os.Stat(filepath.Join(dir, "state.json")); err == nil {
+		if _, err = os.Stat(path); err == nil {
 			// state.json より後に作られることはない。控えの一部だけを戻すと、最近の変更が黙って失われる。
 			err = corrupt(s.journal(), errors.New("state.json があるのに journal.jsonl がありません。控えから戻す場合は、フォルダ全体をコピーしてください"))
 		} else if errors.Is(err, fs.ErrNotExist) {
-			err = nil // 初回の起動。ファイルは Prepare で作る
+			err = nil
 		}
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	if err = s.replay(p, b); err != nil {
-		return nil, nil, err
+	line := 1
+	if !legacy {
+		rest, ok := bytes.CutPrefix(b, []byte(journalHeader))
+		if !ok {
+			return nil, corrupt(s.journal(), errors.New("先頭の行に形式の番号がありません。以前の版で書き込まれた可能性があります。健全な控えから、フォルダ全体を戻してください"))
+		}
+		b, line, s.size = rest, 2, int64(len(journalHeader))
 	}
-	return s, p, nil
+	return p, s.replay(p, b, line)
 }
 
 func (s *Store) journal() string { return filepath.Join(s.dir, "journal.jsonl") }
 
 // Prepare は追記を始められるようにする。検証中に見つけた書きかけの行も、ここで取り除く。
 func (s *Store) Prepare() (err error) {
-	if s.f, err = os.OpenFile(s.journal(), os.O_CREATE|os.O_RDWR, 0o600); err != nil {
+	if s.f, err = os.OpenFile(s.journal(), os.O_RDWR, 0); err != nil {
 		return err
 	}
 	excludeFromGit(s.dir)
@@ -186,17 +213,20 @@ func corrupt(path string, err error) error {
 		"初期状態から始める場合は、保存先のフォルダを別の場所へ移してから起動してください", path, err)
 }
 
-func loadSnapshot(path string) (*persisted, error) {
+func loadSnapshot(path string, legacy bool) (*persisted, error) {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return defaultState(), nil
+		if legacy {
+			return defaultState(), nil
+		}
+		return nil, corrupt(path, errors.New("state.json がありません。控えから戻す場合は、フォルダ全体をコピーしてください"))
 	}
 	if err != nil {
 		return nil, err
 	}
 	p := &persisted{}
-	if err := json.Unmarshal(b, p); err != nil {
-		return nil, corrupt(path, err)
+	if err := unwrap(path, b, legacy, p); err != nil {
+		return nil, err
 	}
 	for _, d := range p.Devices {
 		// 旧版は、初回受信待ちも missing として保存していた
@@ -207,19 +237,25 @@ func loadSnapshot(path string) (*persisted, error) {
 	if p.Notices == nil {
 		p.Notices = []Notice{} // 通知の機能がない旧版のデータ
 	}
+	if p.Audits == nil {
+		p.Audits = []Audit{} // 操作の記録がない旧版のデータ
+	}
+	if p.Reads == nil {
+		p.Reads = map[string]int64{} // 通知の既読がない旧版のデータ
+	}
 	if err := p.validate(); err != nil {
 		return nil, corrupt(path, err)
 	}
 	return p, nil
 }
 
-// replay は journal.jsonl の内容 b を検証しながら p に反映する。ファイルは変更しない。
-func (s *Store) replay(p *persisted, b []byte) error {
+// replay は journal.jsonl の first 行目以降の内容 b を検証しながら p に反映する。ファイルは変更しない。
+func (s *Store) replay(p *persisted, b []byte, first int) error {
 	snapshotSeq, prev := p.Seq, int64(0)
 	bad := func(line int, err error) error {
 		return corrupt(fmt.Sprintf("%s の %d 行目", s.journal(), line), err)
 	}
-	for line := 1; len(b) > 0; line++ {
+	for line := first; len(b) > 0; line++ {
 		end := bytes.IndexByte(b, '\n')
 		if end < 0 {
 			s.torn = len(b) // 書き込み中の強制終了で途切れた行。操作は完了していないため、反映しない
@@ -233,7 +269,7 @@ func (s *Store) replay(p *persisted, b []byte) error {
 			return bad(line, err)
 		}
 		// 番号の重複や欠落は、複数のプロセスによる書き込みや行の消失を示す
-		if (line > 1 && e.Seq != prev+1) || e.Seq > p.Seq+1 {
+		if (line > first && e.Seq != prev+1) || e.Seq > p.Seq+1 {
 			return bad(line, fmt.Errorf("通し番号 %d が連続していません", e.Seq))
 		}
 		prev = e.Seq
@@ -242,8 +278,10 @@ func (s *Store) replay(p *persisted, b []byte) error {
 				return bad(line, err)
 			}
 			// 途中の矛盾は後の行で上書きされて見えなくなるため、1行ごとに確認する
-			if err := p.find(e.DeviceID).validate(); err != nil {
-				return bad(line, err)
+			if d := p.find(e.DeviceID); d != nil {
+				if err := d.validate(); err != nil {
+					return bad(line, err)
+				}
 			}
 		}
 		s.size += int64(end) + 1
@@ -256,7 +294,7 @@ func (s *Store) replay(p *persisted, b []byte) error {
 	if prev <= snapshotSeq {
 		// 集約の直後、ジャーナルを空にする前に終了していた。すべて反映済みのため、Prepare で空にする。
 		// 残したまま追記すると、末尾の行が停電で失われていた場合に番号が途切れてしまう。
-		s.size, s.entries = 0, 0
+		s.size, s.entries = int64(len(journalHeader)), 0
 	}
 	return nil
 }
@@ -279,8 +317,8 @@ func (s *Store) Append(e Entry) error {
 	b = append(b, '\n')
 	// 前回の失敗で位置がずれている可能性があるため、常に末尾を指定して書き込む。
 	_, err = s.f.WriteAt(b, s.size)
-	if err == nil && (len(e.Events) > 0 || e.Mode != "" || e.Notice != nil) {
-		err = s.f.Sync() // 状態遷移と設定変更は、電源断でも失われないようディスクまで書き込む
+	if err == nil && (len(e.Events) > 0 || e.Mode != "" || e.Notice != nil || e.Audit != nil || e.opensSession()) {
+		err = s.f.Sync() // 状態遷移、設定変更、操作の記録、接続の開始は、電源断でも失われないようディスクまで書き込む
 	}
 	if err != nil {
 		return errors.Join(err, s.rewind())
@@ -295,7 +333,7 @@ func (s *Store) Compact(p *persisted) error {
 	if s.entries < s.limit {
 		return nil
 	}
-	b, err := json.Marshal(p)
+	b, err := wrap(p)
 	if err != nil {
 		return err
 	}
@@ -303,29 +341,61 @@ func (s *Store) Compact(p *persisted) error {
 		return err
 	}
 	// ここで強制終了しても、反映済みの行は通し番号で読み飛ばされる。
-	s.size = 0
+	s.size = int64(len(journalHeader))
 	s.entries = 0
 	return s.rewind()
 }
 
+const tempSuffix = ".tmp" // 作りかけのファイルとフォルダの名前に付ける。後に「-（数字）」が続く
+
 // replaceFile は一時ファイルに書き終えてから置き換える。途中で終了しても、元の内容か新しい内容のどちらかが残る。
+// 一時ファイルは毎回、重ならない名前で新しく作り、すでにあるファイルには触れない。
 func replaceFile(path string, b []byte) error {
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+tempSuffix+"-*")
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(b)
+	n, err := f.Write(b)
 	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
-		return err
+		return errors.Join(err, discard(f.Name(), b[:n]))
 	}
-	return os.Rename(tmp, path)
+	return commit(f.Name(), path, b)
+}
+
+// commit は、b を書き終えた tmp で path を置き換える。
+// tmp が別の内容に変わっていれば、ほかのプログラムのものなので、使わずに残して失敗する。
+func commit(tmp, path string, b []byte) error {
+	if !holds(tmp, b) {
+		return fmt.Errorf("%s がほかのプログラムに変更されたか、読み取れないため、保存を中止しました", tmp)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return errors.Join(err, discard(tmp, b))
+	}
+	return nil
+}
+
+// discard は、失敗した保存の一時ファイル tmp を、書いた内容 b のままなら削除する。保存は繰り返し試みるため、残すと増え続ける。
+func discard(tmp string, b []byte) error {
+	if !holds(tmp, b) {
+		return nil
+	}
+	return os.Remove(tmp)
+}
+
+func holds(path string, b []byte) bool {
+	got, err := os.ReadFile(path)
+	return err == nil && bytes.Equal(got, b)
 }
 
 // Close は書き込みを終えてから、最後にロックを解放する。
 func (s *Store) Close() error {
-	if s.f == nil { // Prepare の前。書き込んだものはない
-		return s.lock.Close()
+	var errs []error
+	if s.f != nil { // Prepare の前なら、書き込んだものはない
+		errs = append(errs, s.f.Sync(), s.f.Close())
 	}
-	return errors.Join(s.f.Sync(), s.f.Close(), s.lock.Close())
+	errs = append(errs, s.lock.Close())
+	if s.root != nil {
+		errs = append(errs, s.root.Close())
+	}
+	return errors.Join(errs...)
 }

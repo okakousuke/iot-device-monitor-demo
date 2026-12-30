@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"log"
@@ -32,7 +33,7 @@ const (
 )
 
 const (
-	warningTemp = 70.0  // この値以上で警告
+	warningTemp = 70.0  // この値以上で警告（既定値。機器ごとに変更できる）
 	minTemp     = -50.0 // 受け付ける温度の下限（この値を含む）
 	maxTemp     = 150.0 // 受け付ける温度の上限（この値を含む）
 
@@ -55,7 +56,7 @@ var (
 	errStore         = errors.New("データを保存できませんでした")
 )
 
-// Reading は受信した温度。
+// Reading は受信した温度。At は測定した時刻で、受信が遅れた場合は受信時刻より前になる。
 type Reading struct {
 	Temperature float64 `json:"temperature"`
 	At          int64   `json:"at"`
@@ -81,6 +82,8 @@ type Event struct {
 	Temperature *float64  `json:"temperature,omitempty"`
 	// DurationMs は復旧時のみ設定する。障害の発生から復旧までの時間。
 	DurationMs int64 `json:"durationMs,omitempty"`
+	// WarningTemp は判定に使った警告のしきい値。0 は既定値
+	WarningTemp float64 `json:"warningTemp,omitempty"`
 }
 
 // Device は機器の状態。永続化とAPI応答の両方で使う。
@@ -92,10 +95,12 @@ type Device struct {
 	State      State     `json:"state"`
 	StateSince int64     `json:"stateSince"` // 0 は状態遷移なし（初回待ちのまま）
 	FaultSince int64     `json:"faultSince"` // 0 は障害なし
-	LastSeen   int64     `json:"lastSeen"`   // 最後のハートビートまたは温度の受信時刻。0 は受信なし
+	LastSeen   int64     `json:"lastSeen"`   // 届いたうちで最も新しい測定（ハートビートを含む）の時刻。0 は受信なし
 	History    []Reading `json:"history"`
 	// Notified は最後に通知した内容。空なら、まだ何も通知していない
-	Notified NoticeKind `json:"notified,omitempty"`
+	Notified    NoticeKind `json:"notified,omitempty"`
+	WarningTemp float64    `json:"warningTemp,omitempty"` // 警告のしきい値。0 は既定値
+	Link        Link       `json:"link,omitzero"`
 }
 
 func (d *Device) temperature() *float64 {
@@ -106,6 +111,8 @@ func (d *Device) temperature() *float64 {
 	return &t
 }
 
+func (d *Device) limit() float64 { return cmp.Or(d.WarningTemp, warningTemp) }
+
 // persisted は保存対象の全状態。スナップショットファイルの中身でもある。
 type persisted struct {
 	Seq      int64     `json:"seq"`     // 反映済みジャーナルの通し番号
@@ -114,21 +121,31 @@ type persisted struct {
 	Events   []Event   `json:"events"`   // 新しい順
 	NoticeID int64     `json:"noticeId"` // 最後に採番した通知ID
 	Notices  []Notice  `json:"notices"`  // 新しい順
+	AuditID  int64     `json:"auditId"`  // 最後に採番した操作の記録ID
+	AuthSeq  int64     `json:"authSeq"`  // 記録済みの Audit.Seq の最大値
+	Audits   []Audit   `json:"audits"`   // 新しい順
+	// Reads は利用者ごとの、既読にした最後の通知ID
+	Reads map[string]int64 `json:"reads"`
 }
 
 // Entry はジャーナルの1行。1回の操作による変更をすべて含み、行単位で反映する。
+// 機器に関係しない変更（利用者の操作の記録、通知の既読）では、DeviceID は空になる。
 type Entry struct {
 	Seq         int64    `json:"seq"`
-	DeviceID    string   `json:"deviceId"`
+	DeviceID    string   `json:"deviceId,omitempty"`
 	SeenAt      int64    `json:"seenAt,omitempty"`      // 受信時刻（ハートビート・温度）
 	Temperature *float64 `json:"temperature,omitempty"` // 温度を受信した場合のみ
 	Mode        Mode     `json:"mode,omitempty"`        // モード変更の場合のみ
+	WarningTemp float64  `json:"warningTemp,omitempty"` // しきい値の変更の場合のみ
+	Link        *Link    `json:"link,omitempty"`        // 番号付きの受信と、接続の開始の場合のみ
 	Events      []Event  `json:"events,omitempty"`
 	Notice      *Notice  `json:"notice,omitempty"`
+	Audit       *Audit   `json:"audit,omitempty"`
+	Read        *Read    `json:"read,omitempty"`
 }
 
 func defaultState() *persisted {
-	p := &persisted{Events: []Event{}, Notices: []Notice{}}
+	p := &persisted{Events: []Event{}, Notices: []Notice{}, Audits: []Audit{}, Reads: map[string]int64{}}
 	for i, v := range [][2]string{
 		{"搬送モーター", "第1ライン"},
 		{"冷却ポンプ", "機械室"},
@@ -158,11 +175,32 @@ func (p *persisted) find(id string) *Device {
 // apply は記録済みの変更を反映する。通常動作と再起動時の復元で同じ処理を使う。
 func (p *persisted) apply(e Entry) error {
 	d := p.find(e.DeviceID)
-	if d == nil {
+	if d == nil && (e.DeviceID != "" || e.changesDevice()) {
 		return fmt.Errorf("%w: %q", errUnknownDevice, e.DeviceID)
+	}
+	if a := e.Audit; a != nil {
+		if a.ID != p.AuditID+1 || (a.Seq != 0 && a.Seq <= p.AuthSeq) {
+			return fmt.Errorf("操作の記録の番号（%d, %d）が連続していません", a.ID, a.Seq)
+		}
+		p.addAudit(*a)
+	}
+	if r := e.Read; r != nil {
+		if r.Through > p.NoticeID {
+			return fmt.Errorf("既読の通知ID（%d）が最新の通知ID（%d）を超えています", r.Through, p.NoticeID)
+		}
+		p.Reads[r.User] = r.Through
 	}
 	if e.Mode != "" {
 		d.Mode = e.Mode
+	}
+	if e.WarningTemp != 0 {
+		d.WarningTemp = e.WarningTemp
+	}
+	if l := e.Link; l != nil {
+		if !l.follows(d.Link) {
+			return fmt.Errorf("機器 %s の受信番号（%+v）が、前の番号（%+v）に続いていません", d.ID, *l, d.Link)
+		}
+		d.Link = *l
 	}
 	if e.SeenAt != 0 {
 		d.LastSeen = e.SeenAt
@@ -197,6 +235,11 @@ func (p *persisted) apply(e Entry) error {
 	return nil
 }
 
+// changesDevice は、機器の状態に関する変更を含むかどうかを返す。
+func (e Entry) changesDevice() bool {
+	return e.SeenAt != 0 || e.Mode != "" || e.WarningTemp != 0 || e.Link != nil || len(e.Events) > 0 || e.Notice != nil
+}
+
 // journal は変更の保存先。
 type journal interface {
 	Append(Entry) error
@@ -213,6 +256,9 @@ type Monitor struct {
 	graceFrom int64 // 途絶時間の起点の下限（起動時刻、または時計の飛びを検知した時刻）
 	lastNow   int64
 	subs      map[chan struct{}]struct{}
+	// common は全状態のうち全利用者で同じ部分のJSON。nil なら次に必要とした接続が作る。
+	// 作った後は書き換えず、commit で捨てるだけにする（使っている接続がなくなればGCが回収する）
+	common []byte
 }
 
 func newMonitor(p *persisted, store journal, clock func() int64) *Monitor {
@@ -268,11 +314,12 @@ func (m *Monitor) overdue(d *Device, now int64) []transition {
 	return ts
 }
 
-func received(temp *float64) State {
+// received は、受信が続いている機器の状態を、最新の温度と警告のしきい値 limit（0 は既定値）で判定する。
+func received(temp *float64, limit float64) State {
 	switch {
 	case temp == nil:
 		return StateWaiting // 通信はあるが、温度をまだ一度も受信していない
-	case *temp >= warningTemp:
+	case *temp >= cmp.Or(limit, warningTemp):
 		return StateWarning
 	default:
 		return StateNormal
@@ -287,7 +334,7 @@ func (m *Monitor) buildEvents(d *Device, temp *float64, ts []transition) []Event
 			continue
 		}
 		id++
-		ev := Event{ID: id, DeviceID: d.ID, Kind: KindFault, From: state, To: t.to, At: t.at, Temperature: temp}
+		ev := Event{ID: id, DeviceID: d.ID, Kind: KindFault, From: state, To: t.to, At: t.at, Temperature: temp, WarningTemp: d.WarningTemp}
 		switch {
 		case state == StateWaiting && (t.to == StateNormal || t.to == StateWarning):
 			ev.Kind = KindStarted
@@ -313,6 +360,8 @@ func (m *Monitor) commit(e Entry) error {
 		log.Printf("保存に失敗しました: %v", err)
 		return errStore
 	}
+	// apply は途中まで変更してから失敗することがあるため、成否によらず反映の前に捨てる
+	m.common = nil
 	if err := m.p.apply(e); err != nil {
 		return err
 	}
@@ -329,31 +378,61 @@ func (m *Monitor) commit(e Entry) error {
 	return nil
 }
 
-// Receive はハートビート（temp が nil）または温度を受け付ける。
+// Receive は、番号のないハートビート（temp が nil）または温度を、いま測定したものとして受け付ける。
+// 管理者がAPIから直接送る場合に使う。機器からの送信は Ingest で受け付ける。
 func (m *Monitor) Receive(id string, temp *float64) error {
-	if temp != nil && !validTemp(*temp) {
-		return errBadTemp
+	_, err := m.receive(Telemetry{DeviceID: id, Temperature: temp})
+	return err
+}
+
+// receive は、機器からの受信をすべて処理する。t.Session が 0 なら番号を確認しない。
+// すでに反映した番号か、それより前の番号なら、何も変えずに false を返す。
+func (m *Monitor) receive(t Telemetry) (accepted bool, err error) {
+	if t.Temperature != nil && !validTemp(*t.Temperature) {
+		return false, errBadTemp
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	d := m.p.find(id)
+	d := m.p.find(t.DeviceID)
 	if d == nil {
-		return errUnknownDevice
+		return false, errUnknownDevice
+	}
+	var link *Link
+	if t.Session != 0 {
+		if t.Session != d.Link.Session {
+			return false, errSessionEnded
+		}
+		if t.Seq <= d.Link.Seq {
+			return false, nil
+		}
+		link = &Link{t.Session, t.Seq, d.Link.Missed + t.Seq - d.Link.Seq - 1}
 	}
 	now := m.now()
-	latest := temp
+	seen := now - t.AgeMs
+	if d.LastSeen <= now {
+		seen = max(seen, d.LastSeen) // 番号の順を正とし、測定時刻が前後しないようにする
+	}
+	latest := t.Temperature
 	if latest == nil {
 		latest = d.temperature()
 	}
-	ts := append(m.overdue(d, now), transition{received(latest), now})
-	return m.commit(Entry{
-		DeviceID: id, SeenAt: now, Temperature: temp, Events: m.buildEvents(d, latest, ts),
-		Notice: m.p.buildNotice(d, received(latest), latest, now),
+	state, ts := d.State, m.overdue(d, now)
+	if len(ts) > 0 {
+		state = ts[len(ts)-1].to
+	}
+	// 途絶からの復旧は、新しい測定が届いたときだけとする。切断中にたまった古い測定は、履歴に加えるだけにする。
+	if silent := state == StateMissing || state == StateOffline; !silent || now-seen < missingAfterMs {
+		state = received(latest, d.WarningTemp)
+		ts = append(ts, transition{state, now})
+	}
+	return true, m.commit(Entry{
+		DeviceID: d.ID, SeenAt: seen, Temperature: t.Temperature, Link: link, Events: m.buildEvents(d, latest, ts),
+		Notice: m.p.buildNotice(d, state, latest, now),
 	})
 }
 
-// SetMode はシミュレーターの動作モードを変更する。同時に変更された場合は後の要求が有効になる。
-func (m *Monitor) SetMode(id string, mode Mode) error {
+// SetMode はシミュレーターの動作モードを変更し、操作した利用者とともに記録する。同時に変更された場合は後の要求が有効になる。
+func (m *Monitor) SetMode(id string, mode Mode, actor string) error {
 	if !mode.valid() {
 		return errBadMode
 	}
@@ -366,7 +445,10 @@ func (m *Monitor) SetMode(id string, mode Mode) error {
 	if d.Mode == mode {
 		return nil
 	}
-	return m.commit(Entry{DeviceID: id, Mode: mode})
+	return m.commit(Entry{DeviceID: id, Mode: mode, Audit: &Audit{
+		ID: m.p.AuditID + 1, At: m.now(), Actor: actor, Action: ActSimulatorMode,
+		Target: id, From: string(d.Mode), To: string(mode),
+	}})
 }
 
 // Tick は受信の途絶を判定し、見送っていた通知を出す。画面の接続の有無に関係なく定期的に呼び出す。

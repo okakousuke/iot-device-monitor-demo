@@ -29,10 +29,12 @@ func (k EventKind) valid() bool { return k == KindStarted || k == KindFault || k
 
 func validTemp(t float64) bool { return t >= minTemp && t <= maxTemp } // NaN は false になる
 
-// checkMeasured は、正常・警告の状態が温度と一致するかを、受信時と同じ判定で確認する。
+func validLimit(t float64) bool { return t > 0 && t <= maxTemp } // 警告のしきい値。保存データの 0 は既定値を表す
+
+// checkMeasured は、正常・警告の状態が、温度と当時のしきい値 limit に一致するかを、受信時と同じ判定で確認する。
 // 途絶・オフライン・初回待ちは温度では決まらないため、対象にしない。
-func (s State) checkMeasured(temp *float64) error {
-	if s != StateNormal && s != StateWarning || s == received(temp) {
+func (s State) checkMeasured(temp *float64, limit float64) error {
+	if s != StateNormal && s != StateWarning || s == received(temp, limit) {
 		return nil
 	}
 	if temp == nil {
@@ -105,7 +107,10 @@ func (p *persisted) validate() error {
 	if newest != p.EventID {
 		return fmt.Errorf("eventId（%d）が最新の履歴ID（%d）と一致しません", p.EventID, newest)
 	}
-	return p.validateNotices()
+	if err := p.validateNotices(); err != nil {
+		return err
+	}
+	return p.validateAudits()
 }
 
 func (d *Device) validate() error {
@@ -129,6 +134,12 @@ func (d *Device) validate() error {
 			return fmt.Errorf("%s の日時（%d）が不正です", v.name, v.at)
 		}
 	}
+	if d.WarningTemp != 0 && !validLimit(d.WarningTemp) {
+		return fmt.Errorf("警告のしきい値（%g）が不正です", d.WarningTemp)
+	}
+	if err := d.Link.validate(); err != nil {
+		return err
+	}
 	if d.History == nil {
 		return errors.New("history がありません")
 	}
@@ -148,7 +159,7 @@ func (d *Device) validate() error {
 	case d.State == StateWaiting && len(d.History) > 0:
 		return fmt.Errorf("状態 %q と測定値の有無が矛盾しています", d.State)
 	}
-	return d.State.checkMeasured(d.temperature())
+	return d.State.checkMeasured(d.temperature(), d.WarningTemp)
 }
 
 func (e Event) validate() error {
@@ -163,8 +174,10 @@ func (e Event) validate() error {
 		return errors.New("履歴の日時または継続時間が不正です")
 	case e.Temperature != nil && !validTemp(*e.Temperature):
 		return errors.New("履歴の温度が不正です")
+	case e.WarningTemp != 0 && !validLimit(e.WarningTemp):
+		return errors.New("履歴のしきい値が不正です")
 	}
-	if err := e.To.checkMeasured(e.Temperature); err != nil {
+	if err := e.To.checkMeasured(e.Temperature, e.WarningTemp); err != nil {
 		return fmt.Errorf("履歴の%w", err)
 	}
 	return nil
@@ -175,7 +188,7 @@ func (e Entry) validate() error {
 	switch {
 	case e.Seq <= 0:
 		return fmt.Errorf("通し番号（%d）が不正です", e.Seq)
-	case e.SeenAt == 0 && e.Mode == "" && len(e.Events) == 0 && e.Notice == nil:
+	case !e.changesDevice() && e.Audit == nil && e.Read == nil:
 		return errors.New("変更の内容がありません")
 	case e.SeenAt != 0 && !validTime(e.SeenAt):
 		return fmt.Errorf("受信日時（%d）が不正です", e.SeenAt)
@@ -183,6 +196,13 @@ func (e Entry) validate() error {
 		return errors.New("温度が不正です")
 	case e.Mode != "" && !e.Mode.valid():
 		return fmt.Errorf("動作モード %q が不正です", e.Mode)
+	case e.WarningTemp != 0 && !validLimit(e.WarningTemp):
+		return fmt.Errorf("警告のしきい値（%g）が不正です", e.WarningTemp)
+	}
+	if e.Link != nil {
+		if err := e.Link.validate(); err != nil {
+			return err
+		}
 	}
 	if e.Notice != nil {
 		if err := e.Notice.validate(); err != nil {
@@ -190,6 +210,16 @@ func (e Entry) validate() error {
 		}
 		if e.Notice.DeviceID != e.DeviceID {
 			return fmt.Errorf("通知の機器ID %q が %q と一致しません", e.Notice.DeviceID, e.DeviceID)
+		}
+	}
+	if e.Audit != nil {
+		if err := e.Audit.validate(); err != nil {
+			return err
+		}
+	}
+	if e.Read != nil {
+		if err := e.Read.validate(); err != nil {
+			return err
 		}
 	}
 	for _, ev := range e.Events {

@@ -10,7 +10,7 @@ const RETRY_MS = 2_000;
 function parse(data: string): Snapshot | null {
   try {
     const v = JSON.parse(data) as Partial<Snapshot>;
-    return typeof v.now === 'number' && v.limits && Array.isArray(v.devices) && Array.isArray(v.events) && Array.isArray(v.notices)
+    return typeof v.now === 'number' && v.limits && Array.isArray(v.devices) && Array.isArray(v.events) && Array.isArray(v.notices) && v.user
       ? (v as Snapshot)
       : null;
   } catch {
