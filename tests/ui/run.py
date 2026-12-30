@@ -1,7 +1,7 @@
 """ビルド済みの製品と実際のChromeで画面を検査する入口（標準ライブラリのみ）。
 
-ログには固定の検査ID、段階、集計だけを出す。閲覧者の初期パスワードは
-メモリと、Nodeの標準入力パイプだけで扱う。
+ログには固定の検査ID、段階、原因の分類、検証済みの数値、集計だけを出す。
+閲覧者の初期パスワードは、メモリとNodeの標準入力パイプだけで扱う。
 """
 
 from __future__ import annotations
@@ -17,15 +17,19 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[2]
 BROWSER_SCRIPT = Path(__file__).resolve().with_name("browser.cjs")
 WINDOWS = os.name == "nt"
 BINARY = ROOT / ("iot-monitor.exe" if WINDOWS else "iot-monitor")
 
-# 各待ち時間の上限（秒）。すべて使い切っても合計58秒未満に収める。
+# 各待ち時間の上限（秒）。製品の起動からNodeの終了までは、合わせて42秒の共有期限で抑える。
+# 強制終了の待ちを含む合計は58秒（42+2+2+7+2+1+2）で、外側の60秒の監視に対して余裕を残す。
+# 待ち時間の合計であり、全体の実行時間を保証するものではない。
 READY_SECONDS = 8
-BROWSER_SECONDS = 33  # browser.cjs 自身の期限（30秒）より長くする
+BROWSER_SECONDS = 38  # browser.cjs 自身の期限（起動を含めて35秒）より長くする
+SHARED_SECONDS = 42  # 製品の起動直前から数える、起動待ちとNodeの共有期限
 STOP_SECONDS = 7  # 製品側の停止処理の上限（5秒）より長くする
 KILL_SECONDS = 2
 READER_SECONDS = 1
@@ -54,16 +58,50 @@ for _width in WIDTHS:
     CHECKS += [f"{_width} {name}" for name in _names]
 CHECKS += ["signed out", "no external page requests or errors"]
 
-STAGES = ["input", "launch", "login", "live", "logout", "close"]
-STAGES += [f"{part} {width}" for width in WIDTHS for part in ("overview", "list", "history")]
+# 段階の順番と、それぞれで合格するはずの検査の数。
+STAGES = [("input", 0), ("launch", 0), ("context", 0), ("route", 0), ("page", 0)]
+STAGES += [("open", 1), ("login", 1), ("live", 2)]
+for _width in WIDTHS:
+    STAGES += [(f"overview {_width}", 6), (f"list {_width}", 6)]
+    STAGES += [(f"history {_width}", 5 if _width == 390 else 4)]
+STAGES += [("logout", 2), ("close", 0)]
 
-# Nodeの出力のうち、ここにある行だけをログへ出す。
-SAFE_LINES = {f"{result} {name}" for result in ("PASS", "FAIL") for name in CHECKS}
-SAFE_LINES |= {f"STAGE {stage}" for stage in STAGES}
+
+def build_plan() -> list[tuple[str, str]]:
+    """最後まで成功したときの出力を、行の種類と名前の順番で表す。"""
+    names = iter(CHECKS)
+    plan = [("VERSION", "playwright")]
+    for stage, count in STAGES:
+        plan.append(("START", stage))
+        plan += [("PASS", next(names)) for _ in range(count)]
+        plan.append(("DONE", stage))
+        if stage == "launch":
+            plan.append(("VERSION", "chrome"))
+    return plan
+
+
+PLAN = build_plan()
+MILLISECONDS = r"(0|[1-9]\d{0,4})ms"
+TAILS = {
+    "VERSION": r" (?:unknown|\d{1,5}(?:\.\d{1,5}){1,3})",
+    "START": f" at {MILLISECONDS}",
+    "DONE": f" in {MILLISECONDS}",
+    "PASS": "",
+}
+STOPPED_LINE = re.compile(
+    rf"STOPPED ([a-z]+(?: \d+)?) by (timeout|deadline|launch-error|disconnected|check|error) after {MILLISECONDS}",
+    re.ASCII,
+)
 
 
 class Failure(Exception):
     """そのままログへ出せる、固定の英数字の理由だけを持つ失敗。"""
+
+
+class Report(NamedTuple):
+    lines: list[str]  # 検証を通り、ログへ出してよい行
+    valid: bool  # 未知の行、順番違い、不正な数値、途中で切れた行がない
+    stopped: str | None  # browser.cjs が報告した中断の分類
 
 
 def say(line: str) -> None:
@@ -95,7 +133,66 @@ def browser_environment(temp: Path) -> dict[str, str]:
     return env
 
 
-def run_browser(viewer: dict[str, str], temp: Path) -> None:
+def parse_report(output: bytes) -> Report:
+    """Nodeの出力を予定の順番と照合し、最初の不正な行から先を採用しない。"""
+    *lines, rest = output.decode("ascii", "replace").split("\n")
+    accepted: list[str] = []
+    stopped = None
+    check_failed = False
+    stage = ""
+    position = started = clock = 0
+    for line in lines:
+        kind, name = PLAN[position] if position < len(PLAN) else ("", "")
+        at = clock
+        if stopped:
+            break
+        if match := STOPPED_LINE.fullmatch(line):
+            at = started + int(match[3])
+            if match[1] != stage or (match[2] == "check") != check_failed:
+                break
+            stopped = match[2]
+        elif check_failed:
+            break
+        elif kind == "PASS" and line == f"FAIL {name}":
+            check_failed = True
+        elif kind and (match := re.fullmatch(re.escape(f"{kind} {name}") + TAILS[kind], line, re.ASCII)):
+            position += 1
+            if kind == "START":
+                stage, at = name, int(match[1])
+                started = at
+            elif kind == "DONE":
+                at = started + int(match[1])
+        else:
+            break
+        if not clock <= at <= BROWSER_SECONDS * 1000:
+            stopped = None
+            break
+        clock = at
+        accepted.append(line)
+    return Report(accepted, not rest and len(accepted) == len(lines), stopped)
+
+
+def find_problem(report: Report, returncode: int, timed_out: bool) -> str | None:
+    """失敗の理由を固定の文で返す。すべて期待どおりのときだけNoneを返す。"""
+    if timed_out:
+        return "browser timeout"
+    if not report.valid:
+        return "browser output is invalid"
+    if report.stopped and returncode == 0:
+        return "browser exit code does not match its output"
+    if report.stopped == "check":
+        return "browser checks failed"
+    if report.stopped:
+        return f"browser stopped by {report.stopped}"
+    if returncode != 0:
+        return "browser process exited abnormally" if report.lines else "browser process exited without diagnostics"
+    passed = [line for line in report.lines if line.startswith("PASS ")]
+    if passed != [f"PASS {name}" for name in CHECKS] or len(report.lines) != len(PLAN):
+        return "browser results do not match expected checks"
+    return None
+
+
+def run_browser(viewer: dict[str, str], temp: Path, deadline: float) -> None:
     node = shutil.which("node")
     if node is None:
         raise Failure("node not found")
@@ -110,7 +207,9 @@ def run_browser(viewer: dict[str, str], temp: Path) -> None:
     timed_out = False
     try:
         try:
-            output, _ = proc.communicate(json.dumps(viewer).encode("ascii"), timeout=BROWSER_SECONDS)
+            remaining = max(0, min(BROWSER_SECONDS, deadline - time.monotonic()))
+            output, _ = proc.communicate(json.dumps(viewer).encode("ascii"), timeout=remaining)
+            timed_out = time.monotonic() >= deadline  # 期限後に終わった場合も合格にしない
         except subprocess.TimeoutExpired:
             timed_out = True
             proc.kill()
@@ -120,18 +219,13 @@ def run_browser(viewer: dict[str, str], temp: Path) -> None:
             proc.kill()
             proc.wait(timeout=KILL_SECONDS)
 
-    lines = output.decode("ascii", "replace").splitlines()
-    for line in lines:
-        if line in SAFE_LINES:
-            say(line)
-    passed = {line for line in lines if line in SAFE_LINES and line.startswith("PASS ")}
-    say(f"CHECKS {len(passed)}/{len(CHECKS)}")
-    if timed_out:
-        raise Failure("browser timeout")
-    if proc.returncode != 0:
-        raise Failure("browser checks failed")
-    if lines != [f"PASS {name}" for name in CHECKS]:
-        raise Failure("browser results do not match expected checks")
+    report = parse_report(output)
+    for line in report.lines:
+        say(line)
+    passed = sum(line.startswith("PASS ") for line in report.lines)
+    say(f"CHECKS {passed}/{len(CHECKS)}")
+    if problem := find_problem(report, proc.returncode, timed_out):
+        raise Failure(problem)
 
 
 def run_suite(temp: Path, started: list) -> None:
@@ -140,6 +234,7 @@ def run_suite(temp: Path, started: list) -> None:
     data, browser_temp = temp / "data", temp / "browser"
     data.mkdir()
     browser_temp.mkdir()
+    deadline = time.monotonic() + SHARED_SECONDS
     app = subprocess.Popen(
         [str(BINARY), "-port", "0", "-data", str(data)],
         cwd=ROOT,
@@ -158,7 +253,7 @@ def run_suite(temp: Path, started: list) -> None:
     if len(viewer) != 2:
         raise Failure("app startup failed")
     try:
-        run_browser(viewer, browser_temp)
+        run_browser(viewer, browser_temp, deadline)
     finally:
         viewer.clear()
 
