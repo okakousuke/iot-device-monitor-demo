@@ -146,18 +146,17 @@ RESULT failed
 
 ## GitHub Actions
 
-`.github/workflows/ci.yml` の `browser` ジョブが、`ubuntu-24.04` に用意されているChromeとPython 3で同じ検査を行います。
+`.github/workflows/ci.yml` の `browser` ジョブが、`ubuntu-24.04` に用意されているChromeとPython 3で同じ検査を行います。ジョブ名は `Browser (Ubuntu)` です。
 
 | きっかけ | 検査の回数 |
 | --- | ---: |
-| `ci/v0.4.0-browser-stability` へのpush | 5回 |
-| `main` と `ci/v0.3.0-final` へのpush | 1回 |
+| `main` と `ci/v0.4.0-final` へのpush | 1回 |
 | `workflow_dispatch` による手動実行 | 1回 |
 | プルリクエスト | 実行しない |
 
-5回の検査は、毎回新しい標準ランナーで1回ずつ行い、同時には実行しません。1回でも失敗すると残りを中止し、自動ではやり直しません。ジョブ名は、5回の検査では `Browser (Ubuntu) 1` から `Browser (Ubuntu) 5`、1回だけの検査では `Browser (Ubuntu)` です。末尾の数字は各ジョブを区別するためのラベルで、実行される順番を保証するものではありません。
+ブラウザージョブを実行する場合は39項目を1回検査します。失敗しても自動ではやり直しません。
 
-5回の検査は安定性を確かめるための初期の受入条件で、長期の失敗率を保証するものではありません。
+v0.4.0の開発中には、コミット [`831db47`](https://github.com/okakousuke/iot-device-monitor-demo/commit/831db4768f3e7dfbb78276c0f945f4c064b54820) でWindowsとUbuntuのそれぞれで39項目が5回連続で合格しました。過去に発生した起動失敗の原因と、長期的な失敗率は未確認です。
 
 手動実行では対象のブランチを選択してください。成果物はアップロードしません。
 

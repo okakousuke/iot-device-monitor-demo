@@ -4,8 +4,7 @@ on:
   push:
     branches:
       - main
-      - ci/v0.3.0-final
-      - ci/v0.4.0-browser-stability
+      - ci/v0.4.0-final
   pull_request:
     branches:
       - main
@@ -86,17 +85,11 @@ jobs:
         run: go test -count=1 ./...
 
   browser:
-    name: "${{ github.event_name == 'push' && github.ref == 'refs/heads/ci/v0.4.0-browser-stability' && format('Browser (Ubuntu) {0}', matrix.run) || 'Browser (Ubuntu)' }}"
+    name: Browser (Ubuntu)
     # 対象ブランチへのpushと手動実行で動かす。プルリクエストでは実行しない。
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    strategy:
-      # 検証用ブランチへのpushだけ、毎回新しいランナーで5回を順番に行う。失敗したら残りを中止する。
-      fail-fast: true
-      max-parallel: 1
-      matrix:
-        run: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/ci/v0.4.0-browser-stability' && '[1,2,3,4,5]' || '[1]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
